@@ -34,6 +34,9 @@ export default function ChatArea({
   onSendText,
   onSendAudio,
   onSendImage,
+  onSendFile,
+  transfers,
+  fileActions,
   onRetry,
   onImageClick,
   onCopyMessage,
@@ -289,6 +292,9 @@ export default function ChatArea({
             onMediaLoad={keepAtBottom}
             onCopy={onCopyMessage}
             onForward={onForwardMessage}
+            transfer={transfers?.[msg.id]}
+            fileActions={fileActions}
+            onError={onError}
           />
         ))}
 
@@ -313,6 +319,7 @@ export default function ChatArea({
         onSendText={onSendText}
         onSendAudio={onSendAudio}
         onSendImage={onSendImage}
+        onSendFile={onSendFile}
       />
     </div>
   );

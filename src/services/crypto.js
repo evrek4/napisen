@@ -198,3 +198,72 @@ export async function openTransfer(email, myEphPrivate, sealed) {
 export async function generateEphemeralKeyPair() {
   return subtle.generateKey(ECDH, false, ['deriveBits']);
 }
+
+// ---------- Büyük dosya aktarımı (parçalı, sürdürülebilir) ----------
+// Her dosya için rastgele bir AES-GCM-256 anahtarı üretilir; anahtar yalnızca uçtan uca şifreli
+// mesajın içinde alıcıya gider. Dosya sabit boyutlu parçalara bölünür ve her parça ayrı şifrelenir:
+//   parça = IV (12 bayt) || AES-GCM(şifreli veri + 16 bayt etiket)
+// Ek doğrulama verisi dosya kimliğini, parça sırasını ve toplam parça sayısını içerir; böylece sunucu
+// parçaların yerini değiştiremez, başka dosyanın parçasını koyamaz veya dosyayı sondan kırpamaz.
+export const FILE_CHUNK_SIZE = 4 * 1024 * 1024;
+export const FILE_CHUNK_OVERHEAD = 12 + 16;
+
+const fileChunkAad = (fileId, index, total) => enc.encode(`napisen-file-v1|${fileId}|${index}|${total}`);
+
+export function newFileId() {
+  const bytes = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  return 'f_' + Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+export function generateFileKey() {
+  return bytesToBase64(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+}
+
+export async function importFileKey(b64) {
+  const raw = base64ToBytes(b64);
+  if (raw.length !== 32) throw new Error('Geçersiz dosya anahtarı.');
+  return subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+
+export async function encryptFileChunk(key, fileId, index, total, data) {
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const ct = await subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: fileChunkAad(fileId, index, total) },
+    key,
+    data
+  );
+  const out = new Uint8Array(12 + ct.byteLength);
+  out.set(iv, 0);
+  out.set(new Uint8Array(ct), 12);
+  return out;
+}
+
+export async function decryptFileChunk(key, fileId, index, total, sealed) {
+  if (sealed.length < FILE_CHUNK_OVERHEAD) throw new Error('Dosya parçası bozuk.');
+  const pt = await subtle.decrypt(
+    { name: 'AES-GCM', iv: sealed.subarray(0, 12), additionalData: fileChunkAad(fileId, index, total) },
+    key,
+    sealed.subarray(12)
+  );
+  return new Uint8Array(pt);
+}
+
+// Karşı taraftan gelen dosya bilgisini doğrular (güvenilmez girdi). Geçersizse null döner.
+export function parseFileMeta(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const { id, key, chunkSize, chunks, size } = raw;
+  if (typeof id !== 'string' || !/^f_[0-9a-f]{32}$/.test(id)) return null;
+  if (typeof key !== 'string' || key.length !== 44) return null;
+  if (!Number.isSafeInteger(size) || size < 0) return null;
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 64 * 1024 || chunkSize > 16 * 1024 * 1024) return null;
+  if (chunks !== Math.max(1, Math.ceil(size / chunkSize))) return null;
+  // Dosya adı: yol ayırıcıları ve denetim karakterleri temizlenir
+  const name =
+    String(raw.name || '')
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]/g, '_')
+      .replace(/^\.+/, '_')
+      .trim()
+      .slice(0, 200) || 'dosya';
+  return { id, key, chunkSize, chunks, size, name };
+}

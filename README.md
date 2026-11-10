@@ -15,7 +15,15 @@
 | **Kişi bulma** | Kullanıcılar birbirini listeleyemez. Herkesin 8 karakterlik bir **kişi kodu** vardır (ör. `7K3Q-9XW2`); kodu bilen kişi size yazabilir. Kod istendiğinde yenilenebilir. **E-postayla bulunmak isteğe bağlıdır** (varsayılan: kapalı); kapalıyken bir adresin kayıtlı olup olmadığı bile anlaşılamaz. |
 | **Şifreleme** | Her cihaz kendi **ECDH P-256** anahtar çiftini üretir. Sohbet anahtarı `ECDH → HKDF-SHA256 → AES-GCM-256` ile türetilir. Özel anahtar cihazdan çıkmaz. Sunucu yalnızca şifreli veriyi görür. |
 | **Kişi doğrulama (isteğe bağlı)** | Karşı tarafın anahtarı ilk görüşte kaydedilir. Ekstra güvenlik için **yüz yüze QR okutarak** veya 60 haneli güvenlik numarasını karşılaştırarak doğrulayabilirsiniz. Anahtar sonradan değişirse gönderim durur; siz onaylayana kadar mesaj gitmez. |
-| **Sunucu kuralları** | Kimse başkası adına mesaj yazamaz, başkasının mesajını okuyamaz veya başkasının açık anahtarını değiştiremez. Kurallar `tests/rules.test.js` ile test edilir. |
+| **Dosya aktarımı** | Her türden dosya, **boyut sınırı olmadan** gönderilir. Dosya 4 MB'lık parçalara bölünür; her parça dosyaya özel rastgele bir AES-GCM-256 anahtarıyla ayrı ayrı şifrelenip Cloud Storage'a yazılır. Anahtar, dosya adı ve boyutu yalnızca uçtan uca şifreli mesajın içinde gider. Parçalar sıra numarası ve toplam sayıyla doğrulanır; sunucu parçaların yerini değiştiremez veya dosyayı kırpamaz. Alıcı çevrimdışıyken de gönderilebilir. |
+| **Sunucu kuralları** | Kimse başkası adına mesaj yazamaz, başkasının mesajını okuyamaz veya başkasının açık anahtarını değiştiremez. Kurallar `tests/rules.test.js` ve `tests/storage.test.js` ile test edilir. |
+
+### Dosya aktarımı ve kopmalar
+* **Kaldığı yerden devam:** Bağlantı koparsa aktarım "Bağlantı bekleniyor" durumuna geçer ve bağlantı gelince **kendiliğinden, kalınan parçadan** sürer; biten parçalar yeniden aktarılmaz (en fazla o an aktarılan 4 MB'lık parça tekrarlanır).
+* **İndirme:** Sayfa kapansa veya yenilense bile uygulama yeniden açıldığında kendiliğinden sürer. İndirilen parçalar tarayıcı deposunda (IndexedDB) tutulur; bitince **Kaydet** ile cihaza kaydedilir, **Cihazdan sil** ile uygulamadaki kopya kaldırılır.
+* **Yükleme:** Sayfa açık kaldığı sürece kendiliğinden sürer. Sayfa yenilenir veya kapanırsa tarayıcı dosyaya artık erişemez; mesajdaki **Devam et** ile aynı dosya yeniden seçilir ve kalınan parçadan devam edilir.
+* **Sunucuda bekleme:** "Sunucuda Sakla" kapalıyken şifreli parçalar alıcı indirmeyi bitirince sunucudan silinir. İndirilmeyen dosyalar, kovaya tanımlanan yaşam döngüsü kuralıyla (varsayılan 14 gün, `storage.lifecycle.json`) silinir.
+* Dosyalar uygulama içinde açılmaz, yalnızca kaydedilir. Fotoğraf düğmesi görseli küçültüp sohbette gösterir; ataş düğmesi dosyayı olduğu gibi gönderir.
 
 ### Gizlilik seçenekleri
 * **Yeni mesaj bildirimleri** (varsayılan: açık): Uygulama açıkken ekranda uyarı, arka plandayken sistem bildirimi (mesaj içeriği gösterilmez). Bildirim sesi ayrıca kapatılabilir.
@@ -34,7 +42,8 @@
 ### Bilinen sınırlar
 * Bir hesap aynı anda tek bir anahtarla çalışır. Yeni cihaza **taşıma** yapılırsa iki cihaz da aynı anahtarı kullanır; "Sunucuda Sakla" kapalıyken bir mesaj yalnızca onu ilk alan cihazda görünür.
 * Uygulama tamamen kapalıyken bildirim gelmez (bunun için FCM ve bir sunucu fonksiyonu gerekir). Uygulama açık veya arka plandayken bildirim gelir.
-* Kimin kime, ne zaman yazdığı ve medya boyutu sunucuda görünür; mesaj içeriği ve türü görünmez.
+* Dosya aktarımında kullanıcı başına kota yoktur: bir kullanıcı çok büyük dosyalar yükleyerek depolama maliyeti oluşturabilir. Parça boyutu, yaşam döngüsü kuralı ve askıya alma bunu sınırlar; bütçe uyarısı tanımlamanız önerilir.
+* Kimin kime, ne zaman yazdığı ve medya/dosya boyutu sunucuda görünür; mesaj içeriği ve türü görünmez.
 * Bir kişiyle yazıştığınızda onun uygulaması e-posta adresinizi teknik olarak bilir (mesajlar e-posta üzerinden yönlendirilir); arayüzde gösterilmez.
 
 ---
@@ -46,7 +55,8 @@
 2. **Authentication → Sign-in method → Google**'ı etkinleştirin.
 3. **Authentication → Settings → Authorized domains** listesine uygulamayı yayınlayacağınız alan adını ekleyin (Firebase Hosting kullanırsanız otomatik eklenir).
 4. **Firestore Database → Veritabanı oluştur** (*production mode* seçin; kuralları biz yükleyeceğiz).
-5. **Proje ayarları → Web uygulaması ekle (</>)** ve verilen `firebaseConfig` değerlerini not edin.
+5. **Storage → Başlayın** ile Cloud Storage'ı etkinleştirin (dosya aktarımı için; Blaze planı gerektirir).
+6. **Proje ayarları → Web uygulaması ekle (</>)** ve verilen `firebaseConfig` değerlerini not edin.
 
 ### 2. Ortam değişkenleri
 Bu depo `napisen-a7f4a` projesine bağlıdır (`.env.production`, `.env.development`, `.firebaserc`).
@@ -60,6 +70,18 @@ npx firebase login
 ```bash
 npm run deploy:rules
 ```
+
+İlk yayında CLI, depolama kurallarının Firestore'a (askı ve engel listesi) bakabilmesi için bir izin sorar; onaylayın.
+
+Dosya aktarımı için depolama kovasına bir kez iki ayar yapılır (`gcloud` ile; kova adı `.env.production` içindeki `VITE_FIREBASE_STORAGE_BUCKET` değeridir):
+```bash
+gcloud storage buckets update gs://napisen-a7f4a.firebasestorage.app --cors-file=storage.cors.json
+```
+```bash
+gcloud storage buckets update gs://napisen-a7f4a.firebasestorage.app --lifecycle-file=storage.lifecycle.json
+```
+* `storage.cors.json`: tarayıcının parçaları indirebilmesi için gereklidir; uygulamayı başka bir alan adında yayınlıyorsanız dosyadaki adresleri güncelleyin.
+* `storage.lifecycle.json`: 14 günden eski dosya parçalarını siler (süreyi dosyadan değiştirebilirsiniz).
 
 ### 4. İlk admini ekleme (bir kez)
 Firebase Console → Firestore → **Data** → **+ Koleksiyon başlat**:
@@ -112,11 +134,15 @@ npm test
 npm run test:rules
 ```
 * `tests/crypto.test.js`: şifreleme, güvenlik numarası ve cihaz taşıma
-* `tests/rules.test.js`: Firestore güvenlik kuralları (emülatörde çalışır, Java gerektirir)
+* `tests/media.test.js`: gelen medyada tür doğrulaması
+* `tests/transfer.test.js`: dosya parçası şifreleme ve kopmalarda kaldığı yerden devam
+* `tests/rules.test.js`, `tests/storage.test.js`: Firestore ve Cloud Storage güvenlik kuralları (emülatörde çalışır, Java gerektirir)
 
 ### Proje yapısı
 ```
 firestore.rules            Sunucu tarafı güvenlik kuralları
+storage.rules              Dosya parçaları için Cloud Storage kuralları
+src/services/transfer.js   Büyük dosya aktarımı: parçalı yükleme/indirme, yeniden deneme, devam
 src/services/crypto.js     ECDH/HKDF/AES-GCM, güvenlik numarası, QR kodları, cihaz taşıma
 src/services/firebase.js   Google girişi, izin listesi, mesaj kuyruğu, parçalı medya
 src/services/db.js         IndexedDB: anahtar, doğrulanmış kişiler, mesaj geçmişi

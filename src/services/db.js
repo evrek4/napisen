@@ -7,7 +7,7 @@
 import { openDB } from 'idb';
 
 const DB_NAME = 'napisen_local_db';
-const DB_VERSION = 3;
+const DB_VERSION = 4;
 
 let dbPromise = null;
 
@@ -36,6 +36,10 @@ export function getLocalDB() {
         if (!db.objectStoreNames.contains('mycontacts')) {
           // Kullanıcının kendi eklediği kişiler (yalnızca bu cihazda; sunucu kişi listesini bilmez)
           db.createObjectStore('mycontacts', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('filechunks')) {
+          // İndirilen büyük dosyaların çözülmüş parçaları (indirme yarıda kalırsa buradan devam eder)
+          db.createObjectStore('filechunks', { keyPath: ['msgId', 'index'] });
         }
         if (!db.objectStoreNames.contains('trusted')) {
           // key: `${owner}|${contact}` (aynı cihazda birden fazla hesap olabilir)
@@ -115,6 +119,31 @@ export async function getMessage(id) {
   return (await getLocalDB()).get('messages', id);
 }
 
+export async function getAllMessages() {
+  return (await getLocalDB()).getAll('messages');
+}
+
+// ---------- Büyük dosya parçaları ----------
+const chunkRange = (msgId) => IDBKeyRange.bound([msgId, 0], [msgId, Number.MAX_SAFE_INTEGER]);
+
+export async function putFileChunk(msgId, index, blob) {
+  return (await getLocalDB()).put('filechunks', { msgId, index, blob });
+}
+
+export async function countFileChunks(msgId) {
+  return (await getLocalDB()).count('filechunks', chunkRange(msgId));
+}
+
+// Parçalar sıra numarasına göre döner (Blob'lar diskte durur, belleğe yüklenmez)
+export async function getFileChunkBlobs(msgId) {
+  const rows = await (await getLocalDB()).getAll('filechunks', chunkRange(msgId));
+  return rows.map((r) => r.blob);
+}
+
+export async function deleteFileChunks(msgId) {
+  return (await getLocalDB()).delete('filechunks', chunkRange(msgId));
+}
+
 export async function getMessagesByConversation(conversationId) {
   const db = await getLocalDB();
   const messages = await db.getAllFromIndex('messages', 'conversationId', conversationId);
@@ -169,6 +198,7 @@ export async function clearMessageHistory() {
   await db.clear('messages');
   await db.clear('media');
   await db.clear('conversations');
+  await db.clear('filechunks');
 }
 
 // Cihazı tamamen sıfırlar (anahtarlar dahil)
@@ -184,4 +214,5 @@ export async function deleteLocalMessage(id) {
   const db = await getLocalDB();
   await db.delete('messages', id);
   await db.delete('media', id);
+  await db.delete('filechunks', chunkRange(id));
 }

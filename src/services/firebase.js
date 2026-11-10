@@ -37,6 +37,15 @@ import {
   Bytes,
 } from 'firebase/firestore';
 
+import {
+  getStorage,
+  connectStorageEmulator,
+  ref as storageRef,
+  uploadBytesResumable,
+  getBytes,
+  deleteObject,
+} from 'firebase/storage';
+
 const env = import.meta.env;
 
 const firebaseConfig = {
@@ -53,15 +62,22 @@ export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey && firebaseCon
 
 let auth = null;
 let db = null;
+let storage = null;
 
 if (isFirebaseConfigured) {
   const app = initializeApp(firebaseConfig);
   auth = getAuth(app);
   db = getFirestore(app);
+  storage = getStorage(app);
+  // Bağlantı koptuğunda SDK'nın uzun süre sessizce beklemesi yerine hatayı çabuk al:
+  // yeniden deneme ve "bağlantı bekleniyor" durumu services/transfer.js içinde yönetilir.
+  storage.maxUploadRetryTime = 20000;
+  storage.maxOperationRetryTime = 20000;
   if (useEmulators) {
     const host = env.VITE_EMULATOR_HOST || window.location.hostname;
     connectAuthEmulator(auth, `http://${host}:9099`, { disableWarnings: true });
     connectFirestoreEmulator(db, host, 8080);
+    connectStorageEmulator(storage, host, 9199);
   }
 }
 
@@ -402,6 +418,53 @@ export function subscribeMessages(field, email, onChange, onError) {
       console.error(`Mesaj dinleme hatası (${field}):`, err);
       onError?.(err);
     }
+  );
+}
+
+// ---------- Büyük dosyalar (Cloud Storage; yalnızca şifreli parçalar) ----------
+// files/{dosyaKimliği}/{parçaNo}. Gönderen ve alıcı, nesnenin özel üst verisinde tutulur;
+// erişimi storage.rules denetler.
+const fileChunkRef = (fileId, index) => storageRef(storage, `files/${fileId}/${index}`);
+
+// onProgress(0..1): parça içi ilerleme. signal iptal edilirse yükleme durdurulur.
+export function uploadFileChunk(fileId, index, bytes, from, to, signal, onProgress) {
+  return new Promise((resolve, reject) => {
+    const task = uploadBytesResumable(fileChunkRef(fileId, index), bytes, {
+      contentType: 'application/octet-stream',
+      customMetadata: { from, to },
+    });
+    const onAbort = () => task.cancel();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    task.on(
+      'state_changed',
+      (snap) => onProgress?.(snap.totalBytes ? snap.bytesTransferred / snap.totalBytes : 0),
+      (err) => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+      () => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }
+    );
+  });
+}
+
+export async function downloadFileChunk(fileId, index, maxBytes) {
+  return new Uint8Array(await getBytes(fileChunkRef(fileId, index), maxBytes));
+}
+
+// count: silinecek parça sayısı (yarım kalan yüklemede yalnızca yüklenenler)
+export async function deleteFileFromServer(fileId, count) {
+  const POOL = 8;
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(POOL, count) }, async () => {
+      while (next < count) {
+        const i = next++;
+        await deleteObject(fileChunkRef(fileId, i)).catch(() => {});
+      }
+    })
   );
 }
 

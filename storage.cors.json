@@ -1,0 +1,7 @@
+[
+  {
+    "origin": ["https://napisen.app", "https://napisen-a7f4a.web.app", "https://napisen-a7f4a.firebaseapp.com"],
+    "method": ["GET"],
+    "maxAgeSeconds": 3600
+  }
+]

@@ -174,6 +174,9 @@ export default function MessengerApp({ me, role, identityState, onLogout }) {
           onSendText={guard((text) => messenger.sendText(activeContact.email, text))}
           onSendAudio={guard((blob, duration) => messenger.sendAudio(activeContact.email, blob, duration))}
           onSendImage={guard((blob) => messenger.sendImage(activeContact.email, blob))}
+          onSendFile={guard((file) => messenger.sendFile(activeContact.email, file))}
+          transfers={messenger.transfers}
+          fileActions={messenger}
           onRetry={guard(messenger.retry)}
           onImageClick={(blob, mimeType, protect) => setLightbox({ blob, mimeType, protect })}
           onCopyMessage={async (msg) => {

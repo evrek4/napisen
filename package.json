@@ -8,10 +8,10 @@
     "dev:emulators": "firebase emulators:start --project demo-napisen",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "vitest run tests/crypto.test.js tests/media.test.js",
-    "test:rules": "firebase emulators:exec --only firestore --project demo-napisen \"vitest run tests/rules.test.js\"",
-    "deploy:rules": "firebase deploy --only firestore:rules",
-    "deploy": "npm run build && firebase deploy --only hosting,firestore:rules",
+    "test": "vitest run tests/crypto.test.js tests/media.test.js tests/transfer.test.js",
+    "test:rules": "firebase emulators:exec --only firestore,storage --project demo-napisen \"vitest run --no-file-parallelism tests/rules.test.js tests/storage.test.js\"",
+    "deploy:rules": "firebase deploy --only firestore:rules,storage",
+    "deploy": "npm run build && firebase deploy --only hosting,firestore:rules,storage",
     "dev:local": "vite --mode emulator"
   },
   "dependencies": {

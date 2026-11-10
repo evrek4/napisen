@@ -1,6 +1,6 @@
 // napisen - Mesaj Giriş ve Ses Kayıt Çubuğu
 import React, { useEffect, useRef, useState } from 'react';
-import { Send, Mic, Paperclip, Trash2, Lock, ShieldOff, Copy } from 'lucide-react';
+import { Send, Mic, Paperclip, Image as ImageIcon, Trash2, Lock, ShieldOff, Copy } from 'lucide-react';
 import { audioRecorder } from '../services/audio';
 import { prepareImage } from '../services/media';
 import { MAX_TEXT_LENGTH } from '../hooks/useMessenger';
@@ -11,6 +11,7 @@ export default function InputBar({
   onSendText,
   onSendAudio,
   onSendImage,
+  onSendFile,
   onError,
   onTyping,
   protectOn,
@@ -21,6 +22,7 @@ export default function InputBar({
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [preparing, setPreparing] = useState(false);
   const fileInputRef = useRef(null);
+  const anyFileInputRef = useRef(null);
   const stoppingRef = useRef(false);
 
   // Bileşen kapanırsa mikrofonu mutlaka serbest bırak
@@ -143,6 +145,17 @@ export default function InputBar({
         onChange={handleFileChange}
         className="hidden"
       />
+      {/* Her türden dosya (boyut sınırı yok; olduğu gibi, sıkıştırılmadan gönderilir) */}
+      <input
+        ref={anyFileInputRef}
+        type="file"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file && !disabled) onSendFile?.(file);
+        }}
+        className="hidden"
+      />
 
       {disabled ? (
         <div className="flex h-12 items-center justify-center gap-2 text-xs text-[#8696a0]">
@@ -209,8 +222,19 @@ export default function InputBar({
             className="flex h-10 w-10 items-center justify-center rounded-full text-[#8696a0] hover:text-[#e9edef] hover:bg-[#374248] transition cursor-pointer"
             title="Fotoğraf Gönder"
           >
-            <Paperclip className="h-5 w-5" />
+            <ImageIcon className="h-5 w-5" />
           </button>
+
+          {/* Dosya Ekle Butonu */}
+          {onSendFile && (
+            <button
+              onClick={() => anyFileInputRef.current?.click()}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[#8696a0] hover:text-[#e9edef] hover:bg-[#374248] transition cursor-pointer"
+              title="Dosya Gönder (boyut sınırı yok, kopmalarda kaldığı yerden devam eder)"
+            >
+              <Paperclip className="h-5 w-5" />
+            </button>
+          )}
 
           {/* Metin Giriş Alanı */}
           <div className="flex-1">

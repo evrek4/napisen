@@ -1,9 +1,20 @@
 // napisen - Mesaj Balonu (Metin, Ses ve Görsel Desteği)
 import React, { useState, useEffect, useRef } from 'react';
 import { ChevronDown, Copy, Forward, ShieldOff } from 'lucide-react';
+import FileAttachment from './FileAttachment';
 import { Play, Pause, Check, CheckCheck, Lock, Mic, FileWarning, Clock, AlertCircle, RotateCw, ShieldQuestion } from 'lucide-react';
 
-export default function MessageBubble({ message, onImageClick, onRetry, onMediaLoad, onCopy, onForward }) {
+export default function MessageBubble({
+  message,
+  onImageClick,
+  onRetry,
+  onMediaLoad,
+  onCopy,
+  onForward,
+  transfer,
+  fileActions,
+  onError,
+}) {
   // Karşı taraf kopyalama/iletmeyi kapattıysa bu mesaj korumalıdır
   const protectedIncoming = !message.isOutgoing && message.protect;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -95,13 +106,13 @@ export default function MessageBubble({ message, onImageClick, onRetry, onMediaL
         // Korumalı mesajda kopyalama ve sağ tık / uzun basma menüsü kapalı
         onCopy={protectedIncoming ? (e) => e.preventDefault() : undefined}
         onContextMenu={(e) => {
-          if (message.type === 'undecryptable') return;
+          if (message.type === 'undecryptable' || message.type === 'file') return;
           e.preventDefault();
           setMenuOpen(true);
         }}
       >
         {/* Mesaj menüsü (masaüstünde üzerine gelince, mobilde uzun basınca) */}
-        {message.type !== 'undecryptable' && (
+        {message.type !== 'undecryptable' && message.type !== 'file' && (
           <div ref={menuRef} className="absolute right-1 top-1 z-10">
             <button
               onClick={() => setMenuOpen((v) => !v)}
@@ -215,6 +226,11 @@ export default function MessageBubble({ message, onImageClick, onRetry, onMediaL
           </div>
         )}
 
+        {/* DOSYA (büyük dosya aktarımı) */}
+        {message.type === 'file' && (
+          <FileAttachment message={message} transfer={transfer} actions={fileActions} onError={onError} />
+        )}
+
         {/* ÇÖZÜLEMEYEN MESAJ */}
         {message.type === 'undecryptable' && (
           <p className="flex items-start gap-1.5 text-xs italic text-red-200 pr-2">
@@ -268,7 +284,10 @@ export default function MessageBubble({ message, onImageClick, onRetry, onMediaL
           )}
         </div>
 
-        {isOutgoing && message.status === 'failed' && (
+        {isOutgoing && message.status === 'failed' && message.type === 'file' && message.error && (
+          <p className="mt-1 rounded-md bg-red-950/50 px-2 py-1 text-[10px] text-red-200">{message.error}</p>
+        )}
+        {isOutgoing && message.status === 'failed' && message.type !== 'file' && (
           <div className="mt-1 flex items-center justify-between gap-2 rounded-md bg-red-950/50 px-2 py-1 text-[10px] text-red-200">
             <span className="truncate">{message.error || 'Gönderilemedi'}</span>
             {onRetry && (message.type === 'text' || message.mediaBlob) && (

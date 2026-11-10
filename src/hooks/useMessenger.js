@@ -18,6 +18,7 @@ import {
   uploadMessage,
   downloadMediaBytes,
   deleteMessageFromServer,
+  deleteFileFromServer,
   markDeliveredOnServer,
 } from '../services/firebase';
 import {
@@ -28,11 +29,19 @@ import {
   decryptBytes,
   decodeVerifyCode,
   normalizeEmail,
+  newFileId,
+  generateFileKey,
+  parseFileMeta,
+  FILE_CHUNK_SIZE,
 } from '../services/crypto';
+import { runUpload, runDownload, assembleFile } from '../services/transfer';
 import {
   conversationIdFor,
   saveMessage,
   getMessage,
+  getAllMessages,
+  countFileChunks,
+  deleteFileChunks,
   getMessagesByConversation,
   updateMessage,
   saveMediaBlob,
@@ -61,6 +70,7 @@ function newMessageId() {
 function previewText(msg) {
   if (msg.type === 'audio') return 'Sesli Mesaj';
   if (msg.type === 'image') return 'Fotoğraf';
+  if (msg.type === 'file') return msg.file?.name ? `Dosya: ${msg.file.name}` : 'Dosya';
   if (msg.type === 'undecryptable') return 'Çözülemeyen mesaj';
   return msg.text || '';
 }
@@ -119,6 +129,18 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
   const memStore = useRef(new Map()); // Hayalet Mod: id -> mesaj (yalnızca RAM)
   const memMetas = useRef({});
   const processed = useRef(new Set());
+  // Büyük dosya aktarımları: id -> AbortController (çalışanlar), id -> File (bu oturumda seçilen kaynak)
+  const activeTransfers = useRef(new Map());
+  const fileSources = useRef(new Map());
+  const [transfers, setTransfers] = useState({}); // id -> { fraction, waiting }
+  const setTransfer = useCallback((id, value) => {
+    setTransfers((prev) => {
+      const next = { ...prev };
+      if (value && activeTransfers.current.has(id)) next[id] = { ...prev[id], ...value };
+      else delete next[id];
+      return next;
+    });
+  }, []);
   const queue = useRef(Promise.resolve());
 
   const myEmail = me.email;
@@ -428,8 +450,21 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
           // Tür gönderenin beyanıdır: yalnızca güvenli görsel/ses türleri kabul edilir (SVG/HTML değil)
           mediaBlob = safeMediaBlob(header.type, plain, header.mimeType);
         }
+        let file = null;
+        if (header.type === 'file') {
+          // Büyük dosya: yalnızca bilgisi gelir; içerik kullanıcı "İndir" deyince parça parça alınır
+          const meta = parseFileMeta(header.file);
+          if (!meta) throw new Error('Dosya bilgisi geçersiz.');
+          file = {
+            ...meta,
+            done: 0,
+            state: 'idle',
+            keep: Boolean(data.keepOnServer || prefsRef.current.serverStorageEnabled),
+          };
+        }
         msg = {
           ...base,
+          ...(file ? { file } : {}),
           type: header.type,
           text: header.type === 'text' ? String(header.text || '') : '',
           duration: header.duration || null,
@@ -505,7 +540,10 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
           // Tür gönderenin beyanıdır: yalnızca güvenli görsel/ses türleri kabul edilir (SVG/HTML değil)
           mediaBlob = safeMediaBlob(header.type, plain, header.mimeType);
         }
+        const fileMeta = header.type === 'file' ? parseFileMeta(header.file) : null;
+        if (header.type === 'file' && !fileMeta) throw new Error('Dosya bilgisi geçersiz.');
         const msg = {
+          ...(fileMeta ? { file: { ...fileMeta, done: fileMeta.chunks, state: 'done' } } : {}),
           id,
           conversationId: conversationIdFor(myEmail, data.to),
           sender: myEmail,
@@ -583,10 +621,10 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
   }, [resetUnread]);
 
   // ---------- Gönderim ----------
-  const send = useCallback(
-    async (to, content) => {
+  // Alıcının sabitlenmiş anahtarını döndürür; gönderim yapılamıyorsa nedenini fırlatır
+  const resolveKey = useCallback(
+    async (to) => {
       if (blockedRef.current.has(to)) throw new Error('Bu kişiyi engellediniz. Mesaj göndermek için engeli kaldırın.');
-      notifyTyping(to, false);
       let publishedKey = usersRef.current[to]?.publicKey;
       if (!publishedKey) publishedKey = (await fetchProfile(to))?.publicKey;
       const pinned = await pinIfNew(to, publishedKey);
@@ -595,33 +633,38 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
       if (status === 'changed') {
         throw new Error('Bu kişinin güvenlik anahtarı değişti. Göndermeden önce yeni anahtarı onaylayın.');
       }
-      const trustedKey = pinned.publicKey;
+      return pinned.publicKey;
+    },
+    [pinIfNew, fetchProfile]
+  );
 
-      const id = newMessageId();
-      const ts = Date.now();
-      const msg = {
-        id,
-        conversationId: conversationIdFor(myEmail, to),
-        sender: myEmail,
-        receiver: to,
-        isOutgoing: true,
-        status: 'sending',
-        timestamp: ts,
-        type: content.type,
-        text: content.text || '',
-        duration: content.duration || null,
-        mimeType: content.blob?.type || null,
-        mediaBlob: content.blob || null,
-        // Gönderen kopyalama/iletmeyi kapattıysa (Ayarlar → Gizlilik)
-        protect: prefsRef.current.allowCopy === false,
-        forwarded: Boolean(content.forwarded),
-      };
-
-      await persist(msg);
-      showInView(msg);
-      await bumpMeta(msg);
-
+  // Kaydedilmiş bir mesajı şifreleyip sunucuya yazar. source: medya Blob'u ya da (büyük dosyada) File.
+  // Büyük dosyada önce şifreli parçalar yüklenir (kalınan parçadan devam eder), mesaj en son yazılır.
+  const deliver = useCallback(
+    async (msg, source, trustedKey) => {
+      const { id, receiver: to } = msg;
+      let ctrl = null;
       try {
+        let file = msg.file || null;
+        if (msg.type === 'file') {
+          ctrl = new AbortController();
+          activeTransfers.current.set(id, ctrl);
+          setTransfer(id, { fraction: (file.done || 0) / file.chunks, waiting: false });
+          await runUpload({
+            file: source,
+            meta: file,
+            from: myEmail,
+            to,
+            startAt: file.done || 0,
+            signal: ctrl.signal,
+            onProgress: (fraction) => setTransfer(id, { fraction }),
+            onWaiting: (waiting) => setTransfer(id, { waiting }),
+            onChunkDone: async (done) => {
+              file = { ...file, done };
+              await patchMessage(id, { file });
+            },
+          });
+        }
         const key = await getKey(to, trustedKey);
         const header = await encryptJSON(
           key,
@@ -630,17 +673,29 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
             text: msg.text,
             duration: msg.duration,
             mimeType: msg.mimeType,
-            ts,
+            ts: msg.timestamp,
             protect: msg.protect,
             forwarded: msg.forwarded,
+            ...(file
+              ? {
+                  file: {
+                    id: file.id,
+                    key: file.key,
+                    chunkSize: file.chunkSize,
+                    chunks: file.chunks,
+                    size: file.size,
+                    name: file.name,
+                  },
+                }
+              : {}),
           },
           headerAad(id, myEmail, to)
         );
         let media = null;
         let mediaBytes = null;
-        if (content.blob) {
-          const sealed = await encryptBytes(key, await content.blob.arrayBuffer(), mediaAad(id));
-          media = { iv: sealed.iv, size: content.blob.size };
+        if (source && msg.type !== 'file') {
+          const sealed = await encryptBytes(key, await source.arrayBuffer(), mediaAad(id));
+          media = { iv: sealed.iv, size: source.size };
           mediaBytes = sealed.data;
         }
         await uploadMessage(
@@ -667,17 +722,221 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
         );
         setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, progress: null } : m)));
         await patchMessage(id, { status: 'sent', error: null }, (m) => m.status === 'sending');
+        fileSources.current.delete(id);
       } catch (err) {
+        // Kullanıcı iptal etti / oturum kapandı: durum olduğu gibi kalır, sonra devam edilebilir
+        if (err?.code === 'transfer-aborted') return;
         console.error('Mesaj gönderilemedi:', err);
         const reason =
           err?.code === 'permission-denied'
             ? 'Sunucu reddetti (kişi sizi engellemiş, hesabı askıda veya anahtar uyuşmazlığı olabilir).'
             : err?.message || 'Gönderilemedi.';
         await patchMessage(id, { status: 'failed', error: reason });
+      } finally {
+        if (ctrl) {
+          activeTransfers.current.delete(id);
+          setTransfer(id, null);
+        }
       }
     },
-    [myEmail, identity, getKey, persist, showInView, bumpMeta, patchMessage, pinIfNew, fetchProfile, notifyTyping]
+    [myEmail, identity, getKey, patchMessage, setTransfer]
   );
+
+  const send = useCallback(
+    async (to, content) => {
+      notifyTyping(to, false);
+      const trustedKey = await resolveKey(to);
+
+      const id = newMessageId();
+      const msg = {
+        id,
+        conversationId: conversationIdFor(myEmail, to),
+        sender: myEmail,
+        receiver: to,
+        isOutgoing: true,
+        status: 'sending',
+        timestamp: Date.now(),
+        type: content.type,
+        text: content.text || '',
+        duration: content.duration || null,
+        mimeType: content.blob?.type || null,
+        mediaBlob: content.blob || null,
+        // Gönderen kopyalama/iletmeyi kapattıysa (Ayarlar → Gizlilik)
+        protect: prefsRef.current.allowCopy === false,
+        forwarded: Boolean(content.forwarded),
+        ...(content.file ? { file: content.file } : {}),
+      };
+
+      await persist(msg);
+      showInView(msg);
+      await bumpMeta(msg);
+      if (content.source) fileSources.current.set(id, content.source);
+      await deliver(msg, content.source || content.blob || null, trustedKey);
+    },
+    [myEmail, persist, showInView, bumpMeta, resolveKey, deliver, notifyTyping]
+  );
+
+  // ---------- Büyük dosya aktarımı ----------
+  const latestMessage = useCallback(
+    async (msg) => memStore.current.get(msg.id) || (await getMessage(msg.id)) || msg,
+    []
+  );
+
+  // Boyut sınırı yoktur: dosya 4 MB'lık şifreli parçalar hâlinde yüklenir
+  const sendFile = useCallback(
+    (to, file) => {
+      const name = String(file.name || 'dosya').slice(0, 200);
+      return send(to, {
+        type: 'file',
+        source: file,
+        file: {
+          id: newFileId(),
+          key: generateFileKey(),
+          chunkSize: FILE_CHUNK_SIZE,
+          chunks: Math.max(1, Math.ceil(file.size / FILE_CHUNK_SIZE)),
+          size: file.size,
+          name,
+          lastModified: file.lastModified || null,
+          done: 0,
+        },
+      });
+    },
+    [send]
+  );
+
+  // Yarıda kalan / başarısız yüklemeyi kalınan parçadan sürdürür. Sayfa yenilendiyse tarayıcı dosyaya
+  // artık erişemez; kullanıcı aynı dosyayı yeniden seçer (picked).
+  const resumeUpload = useCallback(
+    async (msg, picked) => {
+      if (activeTransfers.current.has(msg.id)) return;
+      const source = picked || fileSources.current.get(msg.id);
+      if (!source) {
+        throw Object.assign(new Error('Devam etmek için aynı dosyayı yeniden seçin.'), { code: 'need-file' });
+      }
+      const latest = await latestMessage(msg);
+      const f = latest.file;
+      if (!f) throw new Error('Bu aktarım sürdürülemiyor.');
+      if (
+        source.size !== f.size ||
+        String(source.name || 'dosya').slice(0, 200) !== f.name ||
+        (f.lastModified && source.lastModified && source.lastModified !== f.lastModified)
+      ) {
+        throw new Error(`Bu aynı dosya değil. "${f.name}" dosyasını (değişmemiş hâliyle) seçin.`);
+      }
+      const trustedKey = await resolveKey(latest.receiver);
+      fileSources.current.set(msg.id, source);
+      await patchMessage(msg.id, { status: 'sending', error: null });
+      await deliver({ ...latest, status: 'sending' }, source, trustedKey);
+    },
+    [latestMessage, resolveKey, patchMessage, deliver]
+  );
+
+  // Henüz tamamlanmamış yüklemeyi iptal eder: yüklenen parçalar sunucudan, mesaj cihazdan silinir
+  const cancelUpload = useCallback(
+    async (msg) => {
+      activeTransfers.current.get(msg.id)?.abort('cancel');
+      const latest = await latestMessage(msg);
+      if (latest.status === 'sent' || latest.status === 'delivered') return;
+      fileSources.current.delete(msg.id);
+      memStore.current.delete(msg.id);
+      await deleteLocalMessage(msg.id);
+      setMessages((prev) => prev.filter((m) => m.id !== msg.id));
+      const f = latest.file;
+      if (f) deleteFileFromServer(f.id, Math.min(f.chunks, (f.done || 0) + 1)).catch(() => {});
+    },
+    [latestMessage]
+  );
+
+  // Dosyayı indirir (ya da yarıda kalan indirmeyi sürdürür). Parçalar çözülüp cihaz deposuna yazılır.
+  const downloadFile = useCallback(
+    async (msg) => {
+      const id = msg.id;
+      if (msg.isOutgoing || msg.type !== 'file' || activeTransfers.current.has(id)) return;
+      const ctrl = new AbortController();
+      activeTransfers.current.set(id, ctrl);
+      let file = (await latestMessage(msg)).file;
+      try {
+        file = { ...file, state: 'downloading', error: null };
+        await patchMessage(id, { file });
+        setTransfer(id, { fraction: 0, waiting: false });
+        const done = await runDownload({
+          msgId: id,
+          meta: file,
+          signal: ctrl.signal,
+          onProgress: (fraction) => setTransfer(id, { fraction }),
+          onWaiting: (waiting) => setTransfer(id, { waiting }),
+        });
+        await patchMessage(id, { file: { ...file, state: 'done', done } });
+        // "Sunucuda Sakla" kapalıysa şifreli parçalar teslimden sonra sunucudan silinir
+        if (!file.keep) deleteFileFromServer(file.id, file.chunks).catch(() => {});
+      } catch (err) {
+        const done = await countFileChunks(id).catch(() => file.done || 0);
+        if (err?.code === 'transfer-aborted') {
+          // Kullanıcı duraklattıysa öyle kalır; oturum kapandıysa bir sonraki açılışta kendiliğinden sürer
+          if (ctrl.signal.reason === 'pause') await patchMessage(id, { file: { ...file, state: 'paused', done } });
+        } else {
+          console.error('Dosya indirilemedi:', err);
+          await patchMessage(id, { file: { ...file, state: 'error', done, error: err?.message || 'İndirilemedi.' } });
+        }
+      } finally {
+        activeTransfers.current.delete(id);
+        setTransfer(id, null);
+      }
+    },
+    [latestMessage, patchMessage, setTransfer]
+  );
+
+  const pauseDownload = useCallback((msg) => {
+    activeTransfers.current.get(msg.id)?.abort('pause');
+  }, []);
+
+  // İndirilmiş dosyayı kullanıcının cihazına kaydeder (tarayıcının indirme penceresi)
+  const saveFile = useCallback(
+    async (msg) => {
+      const latest = await latestMessage(msg);
+      const blob = await assembleFile(msg.id, latest.file);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = latest.file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 10 * 60 * 1000);
+    },
+    [latestMessage]
+  );
+
+  // Uygulama deposundaki kopyayı siler (kullanıcının kaydettiği dosyaya dokunmaz)
+  const removeLocalFile = useCallback(
+    async (msg) => {
+      if (activeTransfers.current.has(msg.id)) return;
+      const latest = await latestMessage(msg);
+      await deleteFileChunks(msg.id);
+      await patchMessage(msg.id, { file: { ...latest.file, state: 'idle', done: 0, error: null } });
+    },
+    [latestMessage, patchMessage]
+  );
+
+  // Açılışta: önceki oturumda yarıda kalan indirmeleri kendiliğinden sürdür
+  const downloadFileRef = useRef(downloadFile);
+  downloadFileRef.current = downloadFile;
+  useEffect(() => {
+    let cancelled = false;
+    getAllMessages()
+      .then((all) => {
+        if (cancelled) return;
+        all
+          .filter((m) => m.type === 'file' && !m.isOutgoing && m.receiver === myEmail && m.file?.state === 'downloading')
+          .forEach((m) => downloadFileRef.current(m));
+      })
+      .catch(() => {});
+    const running = activeTransfers.current;
+    return () => {
+      cancelled = true;
+      running.forEach((ctrl) => ctrl.abort('unmount'));
+    };
+  }, [myEmail]);
 
   const sendText = useCallback(
     (to, text) => {
@@ -701,7 +960,7 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
   const forward = useCallback(
     async (msg, to) => {
       if (!msg.isOutgoing && msg.protect) throw new Error('Gönderen bu mesajın iletilmesine izin vermiyor.');
-      if (msg.type === 'undecryptable') throw new Error('Bu mesaj iletilemez.');
+      if (msg.type === 'undecryptable' || msg.type === 'file') throw new Error('Bu mesaj iletilemez.');
       await send(to, {
         type: msg.type,
         text: msg.text,
@@ -716,6 +975,8 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
   // Başarısız mesajı yeni kimlikle tekrar gönder, eskisini kaldır
   const retry = useCallback(
     async (msg) => {
+      // Büyük dosya: baştan göndermek yerine kalınan parçadan sürdür
+      if (msg.type === 'file') return resumeUpload(msg);
       setMessages((prev) => prev.filter((m) => m.id !== msg.id));
       memStore.current.delete(msg.id);
       await deleteLocalMessage(msg.id);
@@ -726,7 +987,7 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
         blob: msg.mediaBlob || null,
       });
     },
-    [send]
+    [send, resumeUpload]
   );
 
   // ---------- Kişi ekleme (kod ile, ya da kişi izin verdiyse e-posta ile) ----------
@@ -897,7 +1158,9 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
                   ? '[Fotoğraf]'
                   : m.type === 'audio'
                     ? '[Sesli mesaj]'
-                    : '[Çözülemeyen mesaj]',
+                    : m.type === 'file'
+                      ? '[Dosya]'
+                      : '[Çözülemeyen mesaj]',
             at: m.timestamp,
           }));
       }
@@ -923,6 +1186,14 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
     sendText,
     sendAudio,
     sendImage,
+    sendFile,
+    resumeUpload,
+    cancelUpload,
+    downloadFile,
+    pauseDownload,
+    saveFile,
+    removeLocalFile,
+    transfers,
     retry,
     verifyByCode,
     verifyBySafetyNumber,

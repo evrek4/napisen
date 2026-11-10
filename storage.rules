@@ -1,0 +1,59 @@
+rules_version = '2';
+
+// napisen - Cloud Storage Güvenlik Kuralları (büyük dosya aktarımı)
+//
+// files/{dosyaKimliği}/{parçaNo}: uçtan uca şifrelenmiş dosya parçaları. Sunucu yalnızca şifreli veriyi
+// görür; anahtar, dosya adı ve türü şifreli mesajın içindedir.
+// Gönderen ve alıcı nesnenin özel üst verisinde (metadata.from / metadata.to) tutulur:
+// - Yalnızca gönderen yazabilir; yalnızca gönderen ve alıcı okuyup silebilir. Kimse listeleyemez.
+// - Askıya alınan hesaplar yazamaz/okuyamaz; alıcının engellediği kişi ona dosya yükleyemez.
+// Askı ve engel denetimi için Firestore'a bakılır (ilk yayında Firebase CLI gerekli izni sorar).
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email_verified == true;
+    }
+
+    function me() {
+      return request.auth.token.email.lower();
+    }
+
+    function allowed() {
+      return signedIn() && !firestore.exists(/databases/(default)/documents/bans/$(me()));
+    }
+
+    function mine(md) {
+      return md.from == me() || md.to == me();
+    }
+
+    match /files/{fileId}/{n} {
+      allow get: if allowed() && mine(resource.metadata);
+
+      // Parça boyutu: 4 MiB veri + şifreleme eki. Aynı parça yalnızca kendi göndereni tarafından
+      // yeniden yazılabilir (yarıda kalan yüklemenin tekrar denenmesi).
+      allow create, update: if allowed()
+        && (resource == null || resource.metadata.from == me())
+        && fileId.matches('^f_[0-9a-f]{32}$')
+        && n.matches('^(0|[1-9][0-9]{0,5})$')
+        && request.resource.size <= 4 * 1024 * 1024 + 64
+        && request.resource.contentType == 'application/octet-stream'
+        && request.resource.metadata.from == me()
+        && request.resource.metadata.to is string
+        && request.resource.metadata.to != me()
+        && firestore.exists(/databases/(default)/documents/users/$(request.resource.metadata.to))
+        && !firestore.exists(/databases/(default)/documents/bans/$(request.resource.metadata.to))
+        && !firestore.exists(/databases/(default)/documents/blocks/$(request.resource.metadata.to)/list/$(me()));
+
+      // Alıcı indirdikten sonra, gönderen iptal ederken (askıdaki hesap da kendi verisini silebilir)
+      allow delete: if signedIn() && mine(resource.metadata);
+      allow list: if false;
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

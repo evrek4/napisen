@@ -46,7 +46,7 @@ import {
   saveMyContact,
   removeMyContact,
 } from '../services/db';
-import { MAX_MEDIA_BYTES } from '../services/media';
+import { MAX_MEDIA_BYTES, safeMediaBlob } from '../services/media';
 
 export const MAX_TEXT_LENGTH = 4000;
 
@@ -63,6 +63,12 @@ function previewText(msg) {
   if (msg.type === 'image') return 'Fotoğraf';
   if (msg.type === 'undecryptable') return 'Çözülemeyen mesaj';
   return msg.text || '';
+}
+
+// Eski sürümlerde kaydedilmiş medya güvenli olmayan bir türle (ör. SVG) saklanmış olabilir
+async function loadStoredMedia(m) {
+  const blob = await getMediaBlob(m.id);
+  return blob ? safeMediaBlob(m.type, blob) : null;
 }
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -419,14 +425,15 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
         if (data.media) {
           const cipher = await downloadMediaBytes(id, data.media.chunks);
           const plain = await decryptBytes(key, data.media.iv, cipher, mediaAad(id));
-          mediaBlob = new Blob([plain], { type: header.mimeType || 'application/octet-stream' });
+          // Tür gönderenin beyanıdır: yalnızca güvenli görsel/ses türleri kabul edilir (SVG/HTML değil)
+          mediaBlob = safeMediaBlob(header.type, plain, header.mimeType);
         }
         msg = {
           ...base,
           type: header.type,
           text: header.type === 'text' ? String(header.text || '') : '',
           duration: header.duration || null,
-          mimeType: header.mimeType || null,
+          mimeType: mediaBlob ? mediaBlob.type : null,
           protect: Boolean(header.protect),
           forwarded: Boolean(header.forwarded),
           timestamp: header.ts || base.timestamp,
@@ -495,7 +502,8 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
         if (data.media) {
           const cipher = await downloadMediaBytes(id, data.media.chunks);
           const plain = await decryptBytes(key, data.media.iv, cipher, mediaAad(id));
-          mediaBlob = new Blob([plain], { type: header.mimeType || 'application/octet-stream' });
+          // Tür gönderenin beyanıdır: yalnızca güvenli görsel/ses türleri kabul edilir (SVG/HTML değil)
+          mediaBlob = safeMediaBlob(header.type, plain, header.mimeType);
         }
         const msg = {
           id,
@@ -507,7 +515,7 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
           type: header.type,
           text: header.type === 'text' ? String(header.text || '') : '',
           duration: header.duration || null,
-          mimeType: header.mimeType || null,
+          mimeType: mediaBlob ? mediaBlob.type : null,
           protect: Boolean(header.protect),
           forwarded: Boolean(header.forwarded),
           timestamp: header.ts || Date.now(),
@@ -550,7 +558,7 @@ export default function useMessenger({ me, identity, myCode, preferences, onInco
       const stored = await getMessagesByConversation(convId);
       const withMedia = await Promise.all(
         stored.map(async (m) =>
-          m.type === 'audio' || m.type === 'image' ? { ...m, mediaBlob: await getMediaBlob(m.id) } : m
+          m.type === 'audio' || m.type === 'image' ? { ...m, mediaBlob: await loadStoredMedia(m) } : m
         )
       );
       const mem = [...memStore.current.values()].filter((m) => m.conversationId === convId);
